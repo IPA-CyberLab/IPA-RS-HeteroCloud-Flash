@@ -5208,15 +5208,12 @@ mod tests {
                 allow_activator: false,
             },
         )?)?;
-        assert!(
-            policy["spec"]["egress"]
-                .as_array()
-                .is_some_and(
-                    |rules| rules.iter().any(|rule| rule["to"][0]["ipBlock"]["cidr"]
-                        == "192.0.2.14/32"
-                        && rule["ports"][0]["port"] == 443)
-                )
-        );
+        assert!(policy["spec"]["egress"].as_array().is_some_and(|rules| {
+            rules.iter().any(|rule| {
+                rule["to"][0]["ipBlock"]["cidr"] == "192.0.2.14/32"
+                    && rule["ports"][0]["port"] == 443
+            })
+        }));
         Ok(())
     }
 

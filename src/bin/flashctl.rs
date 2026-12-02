@@ -15,11 +15,7 @@ use uuid::Uuid;
 #[derive(Debug, Parser)]
 #[command(version, about = "Manage HeteroCloud Flash services")]
 struct Cli {
-    #[arg(
-        long,
-        env = "HETEROCLOUD_API_URL",
-        default_value = "https://heterocloud.example.com/api/v1/"
-    )]
+    #[arg(long, env = "HETEROCLOUD_API_URL")]
     api_url: Url,
 
     #[arg(long, env = "HETEROCLOUD_ORGANIZATION_ID")]

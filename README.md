@@ -190,3 +190,8 @@ Generate the checked-in CRD after changing Rust schema types:
 
 See [gVisor runtime setup](docs/GVISOR_RUNTIME.md) and
 [UDP E2E verification](docs/UDP_E2E.md).
+
+## Deployment configuration
+
+Keep production endpoints, host inventories, runtime values, and incident evidence in access-controlled deployment storage. Supply installation-specific settings through environment variables or a private Helm values file. Public examples use documentation addresses.
+Set `HETEROCLOUD_API_URL` or pass `--api-url` when using `flashctl`.
