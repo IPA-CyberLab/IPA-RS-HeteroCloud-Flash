@@ -209,6 +209,40 @@ spec:
                         required:
                         - port
                         type: object
+                      liveness_check:
+                        description: Restart a running container after consecutive failed checks.
+                        nullable: true
+                        properties:
+                          failure_threshold:
+                            default: 3
+                            format: uint8
+                            maximum: 255.0
+                            minimum: 1.0
+                            type: integer
+                          path:
+                            maxLength: 1024
+                            nullable: true
+                            type: string
+                          period_seconds:
+                            default: 10
+                            format: uint16
+                            maximum: 3600.0
+                            minimum: 1.0
+                            type: integer
+                          port:
+                            format: uint16
+                            maximum: 65535.0
+                            minimum: 1.0
+                            type: integer
+                          timeout_seconds:
+                            default: 1
+                            format: uint16
+                            maximum: 3600.0
+                            minimum: 1.0
+                            type: integer
+                        required:
+                        - port
+                        type: object
                       stateless:
                         default: false
                         description: Do not mount a persistent home. Existing disks remain retained.

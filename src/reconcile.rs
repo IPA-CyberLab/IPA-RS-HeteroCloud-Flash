@@ -1838,6 +1838,7 @@ fn preserve_legacy_probe_fields(current: &Deployment, desired: &mut Deployment) 
             if let Some(previous) = old.containers.iter().find(|c| c.name == container.name) {
                 container.readiness_probe = previous.readiness_probe.clone();
                 container.startup_probe = previous.startup_probe.clone();
+                container.liveness_probe = previous.liveness_probe.clone();
                 container.lifecycle = previous.lifecycle.clone();
             }
         }
@@ -2167,6 +2168,23 @@ fn desired_secret_service_account(
     }))
 }
 
+fn workload_network_probe(
+    port: u16,
+    path: Option<&str>,
+    period_seconds: u16,
+    timeout_seconds: u16,
+    failure_threshold: u32,
+) -> Value {
+    let mut probe = match path {
+        Some(path) => json!({"httpGet":{"path":path,"port":port,"scheme":"HTTP"}}),
+        None => json!({"tcpSocket":{"port":port}}),
+    };
+    probe["periodSeconds"] = json!(period_seconds);
+    probe["timeoutSeconds"] = json!(timeout_seconds);
+    probe["failureThreshold"] = json!(failure_threshold);
+    probe
+}
+
 fn desired_deployment(
     flash: &FlashService,
     owner: &OwnerReference,
@@ -2282,38 +2300,42 @@ fn desired_deployment(
         }
     });
     let deployment_policy = workload.deployment.clone().unwrap_or_default();
-    let check = deployment_policy.health_check.clone().or_else(|| {
-        workload
-            .ports
-            .iter()
-            .find(|p| p.protocol == crate::domain::TransportProtocol::Tcp)
-            .map(|p| crate::deployment::HealthCheck {
-                port: p.container_port,
-                path: None,
-            })
-    });
-    if let Some(check) = check {
-        let action = if let Some(path) = check.path {
-            json!({"httpGet":{"path":path,"port":check.port,"scheme":"HTTP"}})
-        } else {
-            json!({"tcpSocket":{"port":check.port}})
-        };
-        let mut readiness = action.clone();
-        readiness["periodSeconds"] = json!(5);
-        readiness["timeoutSeconds"] = json!(2);
-        readiness["failureThreshold"] = json!(3);
-        let mut startup = action;
-        startup["periodSeconds"] = json!(5);
-        startup["timeoutSeconds"] = json!(2);
-        startup["failureThreshold"] = json!(
-            deployment_policy
-                .deadline_seconds
-                .saturating_sub(30)
-                .max(30)
-                .div_ceil(5)
+    let readiness_endpoint = deployment_policy
+        .health_check
+        .as_ref()
+        .map(|check| (check.port, check.path.as_deref()))
+        .or_else(|| {
+            workload
+                .ports
+                .iter()
+                .find(|port| port.protocol == crate::domain::TransportProtocol::Tcp)
+                .map(|port| (port.container_port, None))
+        });
+    if let Some((port, path)) = readiness_endpoint {
+        container["readinessProbe"] = workload_network_probe(port, path, 5, 2, 3);
+    }
+
+    let liveness_check = deployment_policy.liveness_check.as_ref();
+    // A service with no readiness endpoint still needs a startup probe to
+    // give the application time to bind its liveness endpoint.
+    let startup_endpoint = readiness_endpoint
+        .or_else(|| liveness_check.map(|check| (check.port, check.path.as_deref())));
+    if let Some((port, path)) = startup_endpoint {
+        let failure_threshold = deployment_policy
+            .deadline_seconds
+            .saturating_sub(30)
+            .max(30)
+            .div_ceil(5);
+        container["startupProbe"] = workload_network_probe(port, path, 5, 2, failure_threshold);
+    }
+    if let Some(check) = liveness_check {
+        container["livenessProbe"] = workload_network_probe(
+            check.port,
+            check.path.as_deref(),
+            check.period_seconds,
+            check.timeout_seconds,
+            u32::from(check.failure_threshold),
         );
-        container["readinessProbe"] = readiness;
-        container["startupProbe"] = startup;
     }
     if workload.effective_gpu_count() > 0 {
         let count = workload.effective_gpu_count().to_string();
@@ -4235,6 +4257,80 @@ mod tests {
             desired.spec.as_ref().map(|s| &s.template),
             "a controller upgrade must not restart existing user containers"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn liveness_is_opt_in_and_uses_its_own_probe() -> anyhow::Result<()> {
+        let mut flash = service(TrafficMode::Forwarded);
+        let render = |flash: &FlashService| {
+            desired_deployment(
+                flash,
+                &owner(),
+                "example/app@sha256:good",
+                GIB_BYTES,
+                DeploymentOptions::default(),
+            )
+        };
+        let workload = |deployment: &Deployment| -> anyhow::Result<Value> {
+            let deployment = serde_json::to_value(deployment)?;
+            Ok(deployment["spec"]["template"]["spec"]["containers"][0].clone())
+        };
+        let original = render(&flash)?;
+        assert!(workload(&original)?["livenessProbe"].is_null());
+
+        flash.spec.workload.deployment = Some(serde_json::from_value(json!({
+            "health_check": {"port": 8080, "path": "/ready"},
+            "liveness_check": {
+                "port": 9090,
+                "path": "/live",
+                "period_seconds": 15,
+                "timeout_seconds": 3,
+                "failure_threshold": 4
+            }
+        }))?);
+        flash.spec.workload.validate()?;
+        let configured = render(&flash)?;
+        let container = workload(&configured)?;
+        assert_eq!(container["startupProbe"]["httpGet"]["path"], "/ready");
+        assert_eq!(container["readinessProbe"]["httpGet"]["port"], 8080);
+        assert_eq!(container["livenessProbe"]["httpGet"]["port"], 9090);
+        assert_eq!(container["livenessProbe"]["httpGet"]["path"], "/live");
+        assert_eq!(container["livenessProbe"]["periodSeconds"], 15);
+        assert_eq!(container["livenessProbe"]["timeoutSeconds"], 3);
+        assert_eq!(container["livenessProbe"]["failureThreshold"], 4);
+        assert!(container["livenessProbe"]["httpGet"].get("host").is_none());
+
+        let mut same_generation = original;
+        super::preserve_legacy_probe_fields(&configured, &mut same_generation);
+        assert_eq!(
+            workload(&same_generation)?["livenessProbe"],
+            container["livenessProbe"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn liveness_on_a_udp_service_still_waits_for_startup() -> anyhow::Result<()> {
+        let mut flash = service(TrafficMode::Forwarded);
+        flash.spec.workload.deployment = Some(serde_json::from_value(json!({
+            "liveness_check": {"port": 9090}
+        }))?);
+        flash.spec.workload.validate()?;
+        let deployment = serde_json::to_value(desired_deployment(
+            &flash,
+            &owner(),
+            "example/app@sha256:good",
+            GIB_BYTES,
+            DeploymentOptions::default(),
+        )?)?;
+        let container = &deployment["spec"]["template"]["spec"]["containers"][0];
+        assert!(container["readinessProbe"].is_null());
+        assert_eq!(container["startupProbe"]["tcpSocket"]["port"], 9090);
+        assert_eq!(container["livenessProbe"]["tcpSocket"]["port"], 9090);
+        assert_eq!(container["livenessProbe"]["periodSeconds"], 10);
+        assert_eq!(container["livenessProbe"]["timeoutSeconds"], 1);
+        assert_eq!(container["livenessProbe"]["failureThreshold"], 3);
         Ok(())
     }
 

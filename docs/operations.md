@@ -64,6 +64,21 @@ The response contains a verdict and a reason code. Host names, device IDs and
 reservations stay inside the provider. The preview performs read-only checks
 and leaves the admission ledger untouched.
 
+## Liveness probes
+
+An optional `spec.workload.deployment.liveness_check` configures the Kubernetes
+`livenessProbe` for the workload container. The check uses a port on the pod
+with TCP by default or HTTP when a path is supplied. Existing startup and
+readiness endpoints retain their own configuration. For workloads without a
+startup endpoint, Flash uses the configured liveness endpoint to protect
+startup time before any liveness checks run.
+
+Apply the updated `deploy/helm/heterocloud-flash/crds/flashservices.yaml`
+before rolling out the provider. Helm upgrades skip CRDs already installed
+from the chart's `crds/` directory. The controller preserves existing probe
+fields when reconciling the same generation. A user-requested service update
+applies changes to the liveness probe.
+
 ## Disposable restore verification
 
 Set `backups.snapshotClass`, `backups.verification.enabled` and optionally
