@@ -1379,6 +1379,8 @@ struct LogsQuery {
     pod: Option<String>,
     #[serde(default)]
     previous: bool,
+    tail_lines: Option<u16>,
+    since_time: Option<String>,
 }
 
 async fn get_logs(
@@ -1391,6 +1393,23 @@ async fn get_logs(
         .authenticator
         .authenticate(&headers, PROVIDER_GET_LOGS_ACTION)?;
     validate_command(&claims, service_instance_id, query.generation)?;
+    if query.pod.is_none()
+        && (query.previous || query.tail_lines.is_some() || query.since_time.is_some())
+    {
+        return Err(ApiError::BadRequest("log options require a pod".into()));
+    }
+    let tail_lines = query.tail_lines.map(i64::from).unwrap_or(MAX_LOG_LINES);
+    if !(1..=MAX_LOG_LINES).contains(&tail_lines) {
+        return Err(ApiError::BadRequest(format!(
+            "tail_lines must be between 1 and {MAX_LOG_LINES}"
+        )));
+    }
+    let since_time = query
+        .since_time
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| ApiError::BadRequest("since_time must be an RFC 3339 timestamp".into()))?;
     validate_resource_scope(&state, &claims, service_instance_id, query.generation).await?;
     let mut containers = state
         .pods
@@ -1411,7 +1430,8 @@ async fn get_logs(
         let params = LogParams {
             container: Some("workload".into()),
             limit_bytes: Some(MAX_LOG_BYTES as i64),
-            tail_lines: Some(MAX_LOG_LINES),
+            tail_lines: Some(tail_lines),
+            since_time,
             previous: query.previous,
             timestamps: true,
             ..LogParams::default()
@@ -2672,7 +2692,20 @@ mod tests {
                     {
                         let query = request.uri().query().ok_or("log query missing")?;
                         assert!(query.contains("container=workload"));
-                        assert!(query.contains("tailLines=500"));
+                        let params: std::collections::BTreeMap<_, _> =
+                            url::form_urlencoded::parse(query.as_bytes()).collect();
+                        if let Some(since) = params.get("sinceTime") {
+                            assert_eq!(since, "2026-12-01T12:00:00Z");
+                            assert_eq!(
+                                params.get("tailLines").map(|value| value.as_ref()),
+                                Some("25")
+                            );
+                        } else {
+                            assert_eq!(
+                                params.get("tailLines").map(|value| value.as_ref()),
+                                Some("500")
+                            );
+                        }
                         assert!(query.contains("limitBytes=262144"));
                         assert!(!query.contains("follow=true"));
                         if query.contains("previous=true") {
@@ -2809,6 +2842,26 @@ mod tests {
             serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
         assert_eq!(body["items"][0]["name"], "flash-workload-abc123");
         assert_eq!(body["text"], "\"test-container-log\"");
+
+        let (response, reads) = signed_status_request(
+            claims.clone(),
+            Some(resource.clone()),
+            format!(
+                "{uri}&pod=flash-workload-abc123&tail_lines=25&since_time=2026-12-01T12%3A00%3A00Z"
+            ),
+        )
+        .await?;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        assert_eq!(reads, 3);
+
+        let (response, reads) = signed_status_request(
+            claims.clone(),
+            Some(resource.clone()),
+            format!("{uri}&pod=flash-workload-abc123&tail_lines=501"),
+        )
+        .await?;
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(reads, 0);
 
         let (response, _) = signed_status_request(
             claims,
