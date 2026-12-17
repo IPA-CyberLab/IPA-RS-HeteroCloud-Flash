@@ -10,6 +10,7 @@ pub mod domain;
 pub mod gpu_scheduler;
 pub mod image;
 pub mod lb_auth;
+mod public_peers;
 pub mod reconcile;
 pub mod vpc;
 mod web;

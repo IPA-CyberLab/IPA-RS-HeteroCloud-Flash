@@ -537,6 +537,7 @@ impl PlacementVerdict {
 
 #[derive(Clone)]
 pub struct ControllerContext {
+    services: kube::runtime::reflector::Store<FlashService>,
     client: Client,
     placement: PlacementConfig,
     namespace: String,
@@ -580,7 +581,9 @@ pub async fn run_controller(client: Client, config: ControllerConfig) -> Result<
     let oidc_secrets = Api::<Secret>::namespaced(client.clone(), &namespace);
     let domains =
         Api::<crate::custom_domains::FlashDomain>::namespaced(client.clone(), &config.namespace);
+    let controller = Controller::new(services, watcher::Config::default());
     let context = Arc::new(ControllerContext {
+        services: controller.store(),
         client,
         placement: config.placement,
         namespace: config.namespace,
@@ -598,7 +601,7 @@ pub async fn run_controller(client: Client, config: ControllerConfig) -> Result<
     let scheduler_client = context.client.clone();
     let scheduler_namespace = namespace.clone();
     let service_controller = async move {
-        Controller::new(services, watcher::Config::default())
+        controller
             .owns(deployments, watcher::Config::default())
             .owns(autoscalers, watcher::Config::default())
             .owns(http_routes, watcher::Config::default())
@@ -1587,6 +1590,12 @@ async fn reconcile(
     } else {
         Vec::new()
     };
+    // Reuse the namespaced controller cache. Ready services reconcile at least every 30s.
+    let peer_services = if flash.spec.workload.public_peers.is_some() {
+        context.services.state()
+    } else {
+        Vec::new()
+    };
     let network_policy = desired_network_policy_with_networks(
         &flash,
         &owner,
@@ -1597,6 +1606,7 @@ async fn reconcile(
             vpc_guard_networks: &context.vpc_guard_networks,
             forwarded_ingress_networks: &forwarded_ingress_networks,
             activator_namespace: &context.activator_namespace,
+            peer_services: &peer_services,
             allow_activator: is_scale_to_zero(&flash),
         },
     )?;
@@ -3646,6 +3656,7 @@ fn desired_network_policy(
             vpc_guard_networks: &[],
             forwarded_ingress_networks: &[],
             activator_namespace: "heterocloud-flash",
+            peer_services: &[],
             allow_activator: false,
         },
     )
@@ -3658,6 +3669,7 @@ struct NetworkPolicyOptions<'a> {
     vpc_guard_networks: &'a [IpNet],
     forwarded_ingress_networks: &'a [IpNet],
     activator_namespace: &'a str,
+    peer_services: &'a [Arc<FlashService>],
     allow_activator: bool,
 }
 
@@ -3673,6 +3685,7 @@ fn desired_network_policy_with_networks(
         vpc_guard_networks,
         forwarded_ingress_networks,
         activator_namespace,
+        peer_services,
         allow_activator,
     } = options;
     let exposure = &flash.spec.workload.exposure;
@@ -3690,7 +3703,7 @@ fn desired_network_policy_with_networks(
             })
         })
         .collect::<Vec<_>>();
-    let ingress = if ports.is_empty() {
+    let mut ingress = if ports.is_empty() {
         Vec::new()
     } else if exposure.endpoint_mode == EndpointMode::Web {
         let mut sources = vec![json!({
@@ -3818,6 +3831,7 @@ fn desired_network_policy_with_networks(
         }
         egress.push(json!({"to": vpc_guard_networks.iter().map(|n| json!({"ipBlock": {"cidr": n.to_string()}})).collect::<Vec<_>>(), "ports": [{"protocol": "TCP", "port": 18083}]}));
     }
+    crate::public_peers::append_rules(flash, peer_services, &mut ingress, &mut egress);
     let mut policy: NetworkPolicy = from_value(json!({
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -4488,6 +4502,7 @@ mod tests {
                         denied_source_cidrs: Vec::new(),
                     },
                     egress: FlashEgress::default(),
+                    public_peers: None,
                     network: None,
                     env: BTreeMap::new(),
                     secret_env: BTreeMap::new(),
@@ -5051,6 +5066,7 @@ mod tests {
                 vpc_guard_networks: &["10.203.0.7/32".parse()?],
                 forwarded_ingress_networks: &[],
                 activator_namespace: "heterocloud-flash",
+                peer_services: &[],
                 allow_activator: false,
             },
         )?)?;
@@ -5301,6 +5317,7 @@ mod tests {
                 secret_manager_networks: &[network],
                 forwarded_ingress_networks: &[],
                 activator_namespace: "heterocloud-flash",
+                peer_services: &[],
                 allow_activator: false,
             },
         )?)?;
@@ -6219,6 +6236,112 @@ mod tests {
         Ok(())
     }
 
+    fn peer_policy(
+        local: &FlashService,
+        peer: &FlashService,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let policy = desired_network_policy_with_networks(
+            local,
+            &owner(),
+            NetworkPolicyOptions {
+                additional_protected_networks: &["203.0.113.0/24".parse()?],
+                dns_networks: &[],
+                secret_manager_networks: &[],
+                vpc_guard_networks: &["10.250.0.2/32".parse()?],
+                forwarded_ingress_networks: &[],
+                activator_namespace: "heterocloud-flash",
+                allow_activator: false,
+                peer_services: &[std::sync::Arc::new(peer.clone())],
+            },
+        )?;
+        Ok(serde_json::to_value(policy)?["spec"].clone())
+    }
+
+    #[test]
+    fn public_peers_use_mutual_service_ids_and_only_declared_container_ports()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut target = service(TrafficMode::Direct);
+        let mut source = service(TrafficMode::Forwarded);
+        source.spec.service_instance_id = "00000000-0000-0000-0000-000000000009".into();
+        source.spec.workload.exposure.kind = ExposureType::Internal;
+        source.spec.workload.ports.clear();
+        source.spec.workload.network = Some(serde_json::from_value(json!({
+            "vpc_id":"00000000-0000-0000-0000-000000000007","security_groups":["workspaces"]
+        }))?);
+        target.spec.workload.ports[0].service_port = 30000;
+        target.spec.workload.ports[0].container_port = 17777;
+        let original = peer_policy(&source, &target)?;
+        let original_target = peer_policy(&target, &source)?;
+        source.spec.workload.public_peers = Some(serde_json::from_value(
+            json!({"egress":{"mode":"selected","service_ids":[target.spec.service_instance_id]}}),
+        )?);
+        assert_eq!(original, peer_policy(&source, &target)?);
+        target.spec.workload.public_peers = Some(serde_json::from_value(
+            json!({"ingress":{"mode":"same_organization"}}),
+        )?);
+        let from = peer_policy(&source, &target)?;
+        let to = peer_policy(&target, &source)?;
+        let outgoing = from["egress"]
+            .as_array()
+            .and_then(|rules| rules.last())
+            .ok_or("no egress")?;
+        let incoming = to["ingress"]
+            .as_array()
+            .and_then(|rules| rules.last())
+            .ok_or("no ingress")?;
+        let ports = json!([{"port":17777,"protocol":"UDP"}]);
+        assert_eq!(outgoing["ports"], ports);
+        assert_eq!(incoming["ports"], ports);
+        assert_eq!(
+            outgoing["to"][0]["podSelector"]["matchLabels"]["flash.heterocloud.io/instance"],
+            target.spec.service_instance_id
+        );
+        assert_eq!(
+            incoming["from"][0]["podSelector"]["matchLabels"]["flash.heterocloud.io/instance"],
+            source.spec.service_instance_id
+        );
+        assert_eq!(from["ingress"], original["ingress"]);
+        assert_eq!(to["egress"], original_target["egress"]);
+        assert_eq!(to["ingress"][0], original_target["ingress"][0]);
+
+        target.spec.organization_id = "00000000-0000-0000-0000-000000000008".into();
+        assert_eq!(original, peer_policy(&source, &target)?);
+        target.spec.workload.public_peers =
+            Some(serde_json::from_value(json!({"ingress":{"mode":"all"}}))?);
+        assert_ne!(original, peer_policy(&source, &target)?);
+        target.spec.service_instance_id = "00000000-0000-0000-0000-000000000006".into();
+        assert_eq!(original, peer_policy(&source, &target)?);
+        source.spec.workload.public_peers = None;
+        assert_eq!(original, peer_policy(&source, &target)?);
+        Ok(())
+    }
+
+    #[test]
+    fn public_peers_exclude_web_internal_empty_and_inactive_targets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut target = service(TrafficMode::Forwarded);
+        let mut source = target.clone();
+        source.spec.service_instance_id = "00000000-0000-0000-0000-000000000009".into();
+        let original = peer_policy(&source, &target)?;
+        source.spec.workload.public_peers =
+            Some(serde_json::from_value(json!({"egress":{"mode":"all"}}))?);
+        target.spec.workload.public_peers =
+            Some(serde_json::from_value(json!({"ingress":{"mode":"all"}}))?);
+        assert_ne!(original, peer_policy(&source, &target)?);
+        target.spec.workload.stopped = true;
+        assert_eq!(original, peer_policy(&source, &target)?);
+        target.spec.workload.stopped = false;
+        target.spec.workload.exposure.endpoint_mode = crate::domain::EndpointMode::Web;
+        assert_eq!(original, peer_policy(&source, &target)?);
+        target.spec.workload.exposure.endpoint_mode = crate::domain::EndpointMode::Ip;
+        target.spec.workload.exposure.kind = ExposureType::Internal;
+        assert_eq!(original, peer_policy(&source, &target)?);
+        target.spec.workload.exposure.kind = ExposureType::Public;
+        target.spec.workload.ports.clear();
+        assert_eq!(original, peer_policy(&source, &target)?);
+        Ok(())
+    }
+
     #[test]
     fn public_service_uses_heteronetwork_forwarding_policy()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6918,6 +7041,7 @@ mod tests {
                 vpc_guard_networks: &[],
                 forwarded_ingress_networks: &["10.244.2.0/32".parse()?],
                 activator_namespace: "heterocloud-flash",
+                peer_services: &[],
                 allow_activator: false,
             },
         )?)?;

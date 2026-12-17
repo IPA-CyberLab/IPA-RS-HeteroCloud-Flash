@@ -429,6 +429,51 @@ spec:
                       - service_port
                       type: object
                     type: array
+                  public_peers:
+                    description: Explicit, bilateral access to public Flash TCP/UDP ports within the cluster.
+                    nullable: true
+                    properties:
+                      egress:
+                        default:
+                          mode: disabled
+                        properties:
+                          mode:
+                            enum:
+                            - disabled
+                            - same_organization
+                            - selected
+                            - all
+                            type: string
+                          service_ids:
+                            items:
+                              format: uuid
+                              type: string
+                            maxItems: 64
+                            type: array
+                        required:
+                        - mode
+                        type: object
+                      ingress:
+                        default:
+                          mode: disabled
+                        properties:
+                          mode:
+                            enum:
+                            - disabled
+                            - same_organization
+                            - selected
+                            - all
+                            type: string
+                          service_ids:
+                            items:
+                              format: uuid
+                              type: string
+                            maxItems: 64
+                            type: array
+                        required:
+                        - mode
+                        type: object
+                    type: object
                   region:
                     type: string
                   replicas:

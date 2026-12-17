@@ -94,6 +94,8 @@ pub struct FlashSpec {
     #[serde(default)]
     pub egress: FlashEgress,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_peers: Option<FlashPublicPeers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<crate::vpc::FlashVpcAttachment>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
@@ -112,6 +114,16 @@ pub struct FlashSpec {
 
 impl FlashSpec {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(peers) = &self.public_peers {
+            peers
+                .validate(
+                    self.exposure.kind == ExposureType::Public
+                        && self.exposure.endpoint_mode != EndpointMode::Web
+                        && !self.ports.is_empty(),
+                    self.egress.mode != FlashEgressMode::Disabled,
+                )
+                .map_err(|message| ValidationError::Field(message.into()))?;
+        }
         if let Some(policy) = &self.deployment {
             policy
                 .validate()
@@ -435,6 +447,66 @@ pub enum EndpointMode {
     Ip,
     LoadBalancer,
     Web,
+}
+
+/// Explicit, bilateral access to public Flash TCP/UDP ports within the cluster.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlashPublicPeers {
+    #[serde(default)]
+    pub ingress: FlashPeerRule,
+    #[serde(default)]
+    pub egress: FlashPeerRule,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlashPeerRule {
+    pub mode: FlashPeerMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 64))]
+    pub service_ids: Vec<uuid::Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashPeerMode {
+    #[default]
+    Disabled,
+    SameOrganization,
+    Selected,
+    All,
+}
+
+impl FlashPublicPeers {
+    pub fn validate(&self, public_transport: bool, can_send: bool) -> Result<(), &'static str> {
+        for rule in [&self.ingress, &self.egress] {
+            if rule.mode == FlashPeerMode::Selected {
+                let mut seen = std::collections::BTreeSet::new();
+                if !(1..=64).contains(&rule.service_ids.len())
+                    || rule
+                        .service_ids
+                        .iter()
+                        .any(|id| id.is_nil() || !seen.insert(id))
+                {
+                    return Err(
+                        "public_peers selected requires 1 to 64 distinct non-nil service UUIDs",
+                    );
+                }
+            } else if !rule.service_ids.is_empty() {
+                return Err("public_peers service_ids require selected mode");
+            }
+        }
+        if self.ingress.mode != FlashPeerMode::Disabled && !public_transport {
+            return Err(
+                "public_peers ingress requires published TCP/UDP ports on an ip or load_balancer endpoint",
+            );
+        }
+        if self.egress.mode != FlashPeerMode::Disabled && !can_send {
+            return Err("public_peers egress requires outbound traffic to be enabled");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -927,6 +999,7 @@ mod tests {
                 denied_source_cidrs: Vec::new(),
             },
             egress: FlashEgress::default(),
+            public_peers: None,
             network: None,
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),

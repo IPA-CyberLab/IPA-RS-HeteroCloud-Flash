@@ -46,8 +46,8 @@ when operators configure real node failure domains.
 - Every workload is ingress- and egress-isolated. Only declared inbound ports
   are exposed; outbound DNS remains available while Pod, Service, LAN,
   HeteroNetwork, link-local, metadata, and operator-configured infrastructure
-  ranges are denied by default. Tenant-to-tenant traffic requires an explicit
-  same-organization grant.
+  ranges are denied by default. A public TCP or UDP peer grant requires
+  explicit agreement by the sending and receiving services.
 - Workloads run as container root inside their selected runtime so Web Shell
   users can use `sudo` when the image provides it. RuntimeDefault seccomp and
   the absence of host mounts or Kubernetes credentials keep container root
@@ -125,6 +125,25 @@ permits public Internet destinations. Protected infrastructure CIDRs cannot be
 granted through the tenant spec. Per-VM and organization-wide resource limits
 are managed by the HeteroCloud owner quota policy. The OCI image counts toward
 each VM's configured disk limit.
+
+### Public Flash peers
+
+The optional workload field `public_peers` selects Flash services within this
+cluster. Each direction defaults to `disabled`. The other modes are
+`same_organization`, `selected` with 1–64 distinct non-nil `service_ids` (UUIDs),
+and `all` including other organizations. For example, a client sets
+`{"egress":{"mode":"same_organization"}}` and its public server sets
+`{"ingress":{"mode":"selected","service_ids":["00000000-0000-0000-0000-000000000001"]}}`
+under `public_peers`, using the actual client ID.
+
+The controller matches both directions and grants only the receiver's published
+TCP/UDP container ports. These rules are additive to VPC grants. They do not
+change Internet CIDR filters. The source can be internal or VPC-attached and
+must have egress enabled. Public web endpoints keep their gateway and authentication.
+Cluster-local clients use the advertised service port when the data plane applies
+the policy after destination translation. NetworkPolicy also allows the matched
+Pod addresses on those ports. Peer changes converge on the next reconcile
+(normally within 30 seconds). Revocation controls new connections.
 
 Flash also meters weekly allocated runtime for CPU, memory, and GPU. CPU is
 recorded as `cpu_millis × ready replicas × seconds`, memory as
